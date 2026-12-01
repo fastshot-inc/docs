@@ -16,12 +16,12 @@ Fastshot builds your iPhone app on its own Mac build machines. There are two way
 ## Build for TestFlight
 
 1. Click **Publish** in the project header. On a phone, open the menu and tap **Publish**. The **iOS** tab opens.
-2. **App Configuration** — enter a **Bundle Identifier**: your app's unique ID, in reverse-domain format (e.g. `com.yourcompany.appname`). Check the **App Name**, leave **Distribution Mode** on **TestFlight**, and click **Save Config**.
+2. **App name and bundle ID**: open this row to see two fields. Check the **App name** and enter a **Bundle ID**: your app's unique ID, in reverse-domain format (e.g. `com.yourcompany.appname`). Click **Save**. If you leave the bundle ID empty, it reads "Set for you when you publish".
 3. **Apple Credentials** — connect your Apple Developer account in one of two ways:
    - **Apple ID Login**: sign in with your Apple ID and password, then enter the 6-digit code sent to your devices. If you belong to several teams, pick one. Fastshot then creates the App Store Connect API key for you.
    - **API Key (.p8)**: enter the **Key ID**, **Team ID** and **Issuer ID** of an App Store Connect API key, and choose its `.p8` file.
 4. **Provisioning** — click **Set Up Provisioning**. Apple needs a bundle ID, a distribution certificate, a provisioning profile and an App Store Connect app before it accepts a build. Fastshot creates them in your Apple account, so you don't have to.
-5. **iOS Builds** — leave **App Store** selected and click **Queue Build**.
+5. **Publish to TestFlight**: click **Publish** on this card.
 
 The build uploads itself to App Store Connect. When it's done, the build card has a **TestFlight** button that opens your app's TestFlight page in App Store Connect.
 
@@ -47,10 +47,9 @@ You can also ask the AI to help with your App Store listing.
 
 ## Sideload an unsigned IPA
 
-1. Under **App Configuration**, set **Distribution Mode** to **Sideload (unsigned IPA)**. Your app needs a bundle identifier and an app name. Click **Save Config**.
-2. Under **iOS Builds**, click **Queue Build**.
-3. When the build is done, click **Install on device**, then **Download unsigned IPA**.
-4. Open the IPA in a sideload tool such as SideStore, AltStore or Sideloadly. The tool signs the app and installs it on your iPhone.
+1. Under the **Publish to TestFlight** card, find the line "No Apple Developer account? Build an unsigned IPA to install with SideStore, AltStore or Sideloadly." Click **Build an unsigned IPA**.
+2. When the build is done, click **Install on device**, then **Download unsigned IPA**.
+3. Open the IPA in a sideload tool such as SideStore, AltStore or Sideloadly. The tool signs the app and installs it on your iPhone.
 
 <Note>
   If you sign with a free Apple ID, renew the app's signature every 7 days.
