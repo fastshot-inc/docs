@@ -1,43 +1,1339 @@
----
-title: "Using Reference Images"
-description: "Upload screenshots and mockups to guide your app's design"
----
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
 
-## What are reference images?
+    function isAuthenticated() {
+      return request.auth != null;
+    }
 
-Reference images are screenshots, mockups, or photos you upload alongside your prompt. The AI uses them as visual guidance when designing your app — matching colors, layout patterns, and overall aesthetic.
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
 
-## How to use them
+    function isAdmin() {
+      return isAuthenticated() && getUserRole() == 'admin';
+    }
 
-1. Click the image upload button in the chat input
-2. Select one or more images from your device
-3. Add a text description explaining what you want
-4. Send the message
+    // ১. Users Collection
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+      allow create: if isAuthenticated() && request.auth.uid == userId
+                    && request.resource.data.role == 'customer';
+      allow update: if isAdmin() || (request.auth.uid == userId
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']));
+    }
 
-<Tip>
-  Always include a text description with your images. "Build an app that looks like this" with a screenshot works much better than uploading an image with no context.
-</Tip>
+    // ২. Bangladesh Locations (8 Divisions, 64 Districts, Upazilas, Unions)
+    match /locations_bd/{locationId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
 
-## What works well
+    // ৩. Businesses (Only approved businesses visible publicly)
+    match /businesses/{businessId} {
+      allow read: if resource.data.is_approved == true || isAdmin()
+                  || (isAuthenticated() && resource.data.owner_uid == request.auth.uid);
+      allow create: if isAuthenticated();
+      allow update: if isAdmin() || (isAuthenticated() && resource.data.owner_uid == request.auth.uid
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['is_approved']));
+    }
 
-- **App screenshots** — screenshots of apps you admire for design inspiration
-- **UI mockups** — wireframes or designs from Figma, Sketch, or similar tools
-- **Moodboard photos** — images that capture the aesthetic you want (colors, textures, mood)
-- **Sketches** — even hand-drawn sketches of your app layout
+    // ৪. Products
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if isAuthenticated() && (
+        get(/databases/$(database)/documents/businesses/$(request.resource.data.business_id)).data.owner_uid == request.auth.uid
+        || isAdmin()
+      );
+    }
 
-## What the AI extracts
+    // ৫. Orders (Payment status & trxID can only be changed by Admin/Cloud Functions)
+    match /orders/{orderId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customer_uid == request.auth.uid ||
+        resource.data.rider_uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAuthenticated()
+                    && request.resource.data.customer_uid == request.auth.uid
+                    && request.resource.data.payment_status == 'pending';
+      allow update: if isAdmin() || (
+        isAuthenticated() && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['payment_status', 'transaction_id', 'total_amount'])
+      );
+    }
 
-From your reference images, the AI identifies:
+    // ৬. Live Rider GPS Tracking
+    match /rider_tracking/{riderId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && (request.auth.uid == riderId || isAdmin());
+    }
 
-- **Color palette** — primary, secondary, accent, and background colors
-- **Layout patterns** — card-based, list-based, grid, etc.
-- **Typography style** — bold headers, minimal text, dense content
-- **Component styles** — rounded corners, shadows, borders, spacing
-- **Overall mood** — playful, professional, minimal, bold
+    // ৭. Ticket Bookings & Complaints
+    match /bookings/{bookingId} {
+      allow read: if isAuthenticated() && (resource.data.user_uid == request.auth.uid || isAdmin());
+      allow create: if isAuthenticated() && request.resource.data.user_uid == request.auth.uid;
+      allow update: if isAdmin();
+    }
 
-## Tips for best results
+    match /complaints/{complaintId} {
+      allow read: if isAuthenticated() && (resource.data.user_uid == request.auth.uid || isAdmin());
+      allow create: if isAuthenticated();
+      allow update: if isAdmin();
+    }
 
-- Upload **2-3 images** for a well-rounded design direction
-- Mix image types — one app screenshot + one moodboard photo works well
-- If you want a specific element from an image, call it out: "Use the card style from this screenshot but with a dark background"
-- Higher quality images produce better results
+    // ৮. Audit Logs
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAuthenticated();
+    }
+  }
+}
+const functions = require("firebase-functions");
+const admin = require("firebase-admin");
+const axios = require("axios");
+
+admin.initializeApp();
+const db = admin.firestore();
+
+// Environment Variables থেকে সিক্রেট লোড (firebase functions:secrets:set ব্যবহার করুন)
+const BKASH_CONFIG = {
+  base_url: process.env.BKASH_BASE_URL || "https://tokenized.sandbox.bka.sh/v1.2.0-beta",
+  app_key: process.env.BKASH_APP_KEY || "",
+  app_secret: process.env.BKASH_APP_SECRET || "",
+  username: process.env.BKASH_USERNAME || "",
+  password: process.env.BKASH_PASSWORD || "",
+};
+
+const SSLCOMMERZ_CONFIG = {
+  base_url: process.env.SSL_BASE_URL || "https://sandbox.sslcommerz.com",
+  store_id: process.env.SSL_STORE_ID || "",
+  store_passwd: process.env.SSL_STORE_PASSWD || "",
+};
+
+const AAMARPAY_CONFIG = {
+  base_url: process.env.AAMARPAY_BASE_URL || "https://sandbox.aamarpay.com",
+  store_id: process.env.AAMARPAY_STORE_ID || "",
+  signature_key: process.env.AAMARPAY_SIGNATURE_KEY || "",
+};
+
+// ১. bKash Token Grant
+async function getBkashToken() {
+  const res = await axios.post(
+    `${BKASH_CONFIG.base_url}/tokenized/checkout/token/grant`,
+    { app_key: BKASH_CONFIG.app_key, app_secret: BKASH_CONFIG.app_secret },
+    { headers: { username: BKASH_CONFIG.username, password: BKASH_CONFIG.password } }
+  );
+  return res.data.id_token;
+}
+
+// ২. bKash পেমেন্ট তৈরি
+exports.createBkashPayment = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Login required.");
+  const { orderId, amount, callbackURL } = data;
+
+  const orderSnap = await db.collection("orders").doc(orderId).get();
+  if (!orderSnap.exists) throw new functions.https.HttpsError("not-found", "Order not found.");
+
+  const token = await getBkashToken();
+  const res = await axios.post(
+    `${BKASH_CONFIG.base_url}/tokenized/checkout/create`,
+    {
+      mode: "0011",
+      payerReference: context.auth.uid,
+      callbackURL,
+      amount: amount.toString(),
+      currency: "BDT",
+      intent: "sale",
+      merchantInvoiceNumber: orderId,
+    },
+    { headers: { Authorization: token, "X-APP-Key": BKASH_CONFIG.app_key } }
+  );
+
+  return { paymentID: res.data.paymentID, bkashURL: res.data.bkashURL };
+});
+
+// ৩. bKash পেমেন্ট ভেরিফিকেশন (Execute)
+exports.verifyBkashPayment = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Login required.");
+  const { paymentID, orderId } = data;
+
+  const token = await getBkashToken();
+  const res = await axios.post(
+    `${BKASH_CONFIG.base_url}/tokenized/checkout/execute`,
+    { paymentID },
+    { headers: { Authorization: token, "X-APP-Key": BKASH_CONFIG.app_key } }
+  );
+
+  if (res.data && res.data.transactionStatus === "Completed") {
+    await db.collection("orders").doc(orderId).update({
+      payment_status: "paid",
+      payment_gateway: "bkash",
+      transaction_id: res.data.trxID,
+      order_status: "confirmed",
+      paid_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    await db.collection("audit_logs").add({
+      action: "PAYMENT_VERIFIED_BKASH",
+      performed_by: context.auth.uid,
+      target_id: orderId,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      details: { trxID: res.data.trxID, amount: res.data.amount },
+    });
+
+    return { success: true, trxID: res.data.trxID };
+  }
+  throw new functions.https.HttpsError("aborted", "bKash verification failed.");
+});
+
+// ৪. SSLCommerz পেমেন্ট ভেরিফিকেশন
+exports.verifySslCommerzPayment = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Login required.");
+  const { valId, orderId } = data;
+
+  const url = `${SSLCOMMERZ_CONFIG.base_url}/validator/api/validationserverAPI.php?val_id=${valId}&store_id=${SSLCOMMERZ_CONFIG.store_id}&store_passwd=${SSLCOMMERZ_CONFIG.store_passwd}&format=json`;
+  const res = await axios.get(url);
+
+  if (res.data && (res.data.status === "VALID" || res.data.status === "VALIDATED")) {
+    await db.collection("orders").doc(orderId).update({
+      payment_status: "paid",
+      payment_gateway: "sslcommerz",
+      transaction_id: res.data.tran_id,
+      order_status: "confirmed",
+      paid_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    await db.collection("audit_logs").add({
+      action: "PAYMENT_VERIFIED_SSLCOMMERZ",
+      performed_by: context.auth.uid,
+      target_id: orderId,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      details: { tran_id: res.data.tran_id, val_id: valId },
+    });
+
+    return { success: true, trxID: res.data.tran_id };
+  }
+  throw new functions.https.HttpsError("aborted", "SSLCommerz verification failed.");
+});
+
+// ৫. aamarPay পেমেন্ট ভেরিফিকেশন
+exports.verifyAamarPayPayment = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Login required.");
+  const { requestId, orderId } = data;
+
+  const url = `${AAMARPAY_CONFIG.base_url}/api/v1/trxcheck/request.php?request_id=${requestId}&store_id=${AAMARPAY_CONFIG.store_id}&signature_key=${AAMARPAY_CONFIG.signature_key}&type=json`;
+  const res = await axios.get(url);
+
+  if (res.data && res.data.pay_status === "Successful") {
+    await db.collection("orders").doc(orderId).update({
+      payment_status: "paid",
+      payment_gateway: "aamarpay",
+      transaction_id: res.data.mer_txnid,
+      order_status: "confirmed",
+      paid_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    await db.collection("audit_logs").add({
+      action: "PAYMENT_VERIFIED_AAMARPAY",
+      performed_by: context.auth.uid,
+      target_id: orderId,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      details: { mer_txnid: res.data.mer_txnid },
+    });
+
+    return { success: true, trxID: res.data.mer_txnid };
+  }
+  throw new functions.https.HttpsError("aborted", "aamarPay verification failed.");
+});
+
+// ৬. Admin Refund Management
+exports.processOrderRefund = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Login required.");
+  const userSnap = await db.collection("users").doc(context.auth.uid).get();
+  if (userSnap.data()?.role !== "admin") {
+    throw new functions.https.HttpsError("permission-denied", "Admin access required.");
+  }
+
+  const { orderId, reason } = data;
+  await db.collection("orders").doc(orderId).update({
+    payment_status: "refunded",
+    order_status: "cancelled",
+    refund_reason: reason || "Admin approved refund",
+    refunded_at: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  await db.collection("audit_logs").add({
+    action: "ORDER_REFUNDED",
+    performed_by: context.auth.uid,
+    target_id: orderId,
+    timestamp: admin.firestore.FieldValue.serverTimestamp(),
+    details: { reason },
+  });
+
+  return { success: true };
+});
+
+// ৭. অর্ডার স্ট্যাটাস আপডেটে Push Notification (FCM)
+exports.onOrderStatusUpdate = functions.firestore
+  .document("orders/{orderId}")
+  .onUpdate(async (change, context) => {
+    const newData = change.after.data();
+    const oldData = change.before.data();
+
+    if (newData.order_status !== oldData.order_status) {
+      const userDoc = await db.collection("users").doc(newData.customer_uid).get();
+      const fcmToken = userDoc.data()?.fcm_token;
+
+      if (fcmToken) {
+        await admin.messaging().send({
+          token: fcmToken,
+          notification: {
+            title: "NICHE APPS - অর্ডার আপডেট",
+            body: `আপনার অর্ডার (#${context.params.orderId.slice(0, 6)}) এখন '${newData.order_status}' অবস্থায় আছে।`,
+          },
+        });
+      }
+    }
+  });
+import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class BdPhoneValidator {
+  static final RegExp _bdRegex = RegExp(r'^\+8801[3-9]\d{8}$');
+
+  static String normalize(String input) {
+    final clean = input.trim().replaceAll(RegExp(r'[\s\-()]'), '');
+    if (clean.startsWith('01') && clean.length == 11) return '+88$clean';
+    if (clean.startsWith('8801') && clean.length == 13) return '+$clean';
+    return clean;
+  }
+
+  static bool isValid(String input) => _bdRegex.hasMatch(normalize(input));
+}
+
+class PhoneOtpLoginScreen extends StatefulWidget {
+  final bool isBangla;
+  const PhoneOtpLoginScreen({super.key, required this.isBangla});
+
+  @override
+  State<PhoneOtpLoginScreen> createState() => _PhoneOtpLoginScreenState();
+}
+
+class _PhoneOtpLoginScreenState extends State<PhoneOtpLoginScreen> {
+  final _phoneController = TextEditingController(text: '+8801');
+  final _otpController = TextEditingController();
+  final _nameController = TextEditingController();
+  String? _verificationId;
+  bool _codeSent = false;
+  bool _loading = false;
+
+  Future<void> _sendOtp() async {
+    if (!BdPhoneValidator.isValid(_phoneController.text)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.isBangla ? 'সঠিক +8801 নম্বর দিন' : 'Enter valid +8801 number')),
+      );
+      return;
+    }
+
+    final phone = BdPhoneValidator.normalize(_phoneController.text);
+    setState(() => _loading = true);
+
+    await FirebaseAuth.instance.verifyPhoneNumber(
+      phoneNumber: phone,
+      verificationCompleted: (cred) async => _completeLogin(cred, phone),
+      verificationFailed: (e) {
+        setState(() => _loading = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'OTP Error')));
+      },
+      codeSent: (verId, _) {
+        setState(() {
+          _verificationId = verId;
+          _codeSent = true;
+          _loading = false;
+        });
+      },
+      codeAutoRetrievalTimeout: (verId) => _verificationId = verId,
+    );
+  }
+
+  Future<void> _verifyOtp() async {
+    if (_verificationId == null || _otpController.text.trim().length != 6) return;
+    setState(() => _loading = true);
+    try {
+      final cred = PhoneAuthProvider.credential(
+        verificationId: _verificationId!,
+        smsCode: _otpController.text.trim(),
+      );
+      await _completeLogin(cred, BdPhoneValidator.normalize(_phoneController.text));
+    } catch (e) {
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Invalid OTP: $e')));
+    }
+  }
+
+  Future<void> _completeLogin(PhoneAuthCredential cred, String phone) async {
+    final userCred = await FirebaseAuth.instance.signInWithCredential(cred);
+    final user = userCred.user;
+    if (user != null) {
+      final ref = FirebaseFirestore.instance.collection('users').doc(user.uid);
+      if (!(await ref.get()).exists) {
+        await ref.set({
+          'uid': user.uid,
+          'phone': phone,
+          'name': _nameController.text.trim(),
+          'role': 'customer',
+          'division': 'ঢাকা',
+          'district': 'ঢাকা',
+          'created_at': FieldValue.serverTimestamp(),
+        });
+      }
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bn = widget.isBangla;
+    return Scaffold(
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.apps_rounded, size: 72, color: Color(0xFF006A4E)),
+            const SizedBox(height: 12),
+            const Text('NICHE APPS', style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+            const Text('সবার আগে বাংলাদেশ', style: TextStyle(fontSize: 16, color: Color(0xFFF42A41))),
+            const SizedBox(height: 24),
+            TextField(
+              controller: _nameController,
+              decoration: InputDecoration(labelText: bn ? 'আপনার নাম' : 'Your Name', border: const OutlineInputBorder()),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _phoneController,
+              keyboardType: TextInputType.phone,
+              decoration: InputDecoration(
+                labelText: bn ? 'মোবাইল নম্বর (+8801XXXXXXXXX)' : 'Mobile Number (+8801XXXXXXXXX)',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_codeSent) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _otpController,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(labelText: bn ? '৬ সংখ্যার OTP' : '6-Digit OTP', border: const OutlineInputBorder()),
+              ),
+            ],
+            const SizedBox(height: 20),
+            SizedBox(
+              width: double.infinity,
+              height: 48,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF006A4E), foregroundColor: Colors.white),
+                onPressed: _loading ? null : (_codeSent ? _verifyOtp : _sendOtp),
+                child: _loading
+                    ? const CircularProgressIndicator(color: Colors.white)
+                    : Text(_codeSent ? (bn ? 'OTP যাচাই করুন' : 'Verify OTP') : (bn ? 'OTP পাঠান' : 'Send OTP')),
+              ),
+            ),
+          ],
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class BangladeshLocations {
+  static const Map<String, List<String>> divisionDistricts = {
+    'ঢাকা': ['ঢাকা', 'গাজীপুর', 'নারায়ণগঞ্জ', 'টাঙ্গাইল', 'কিশোরগঞ্জ', 'মানিকগঞ্জ', 'মুন্সীগঞ্জ', 'নরসিংদী', 'ফরিদপুর', 'গোপালগঞ্জ', 'মাদারীপুর', 'রাজবাড়ী', 'শরীয়তপুর'],
+    'চট্টগ্রাম': ['চট্টগ্রাম', 'কক্সবাজার', 'কুমিল্লা', 'ব্রাহ্মণবাড়িয়া', 'চাঁদপুর', 'ফেনী', 'লক্ষ্মীপুর', 'নোয়াখালী', 'রাঙ্গামাটি', 'খাগড়াছড়ি', 'বান্দরবান'],
+    'রাজশাহী': ['রাজশাহী', 'বগুড়া', 'পাবনা', 'সিরাজগঞ্জ', 'নাটোর', 'নওগাঁ', 'চাঁপাইনবাবগঞ্জ', 'জয়পুরহাট'],
+    'খুলনা': ['খুলনা', 'যশোর', 'সাতক্ষীরা', 'বাগেরহাট', 'ঝিনাইদহ', 'মাগুরা', 'নড়াইল', 'কুষ্টিয়া', 'চুয়াডাঙ্গা', 'মেহেরপুর'],
+    'বরিশাল': ['বরিশাল', 'পটুয়াখালী', 'ভোলা', 'পিরোজপুর', 'বরগুনা', 'ঝালকাঠি'],
+    'সিলেট': ['সিলেট', 'মৌলভীবাজার', 'হবিগঞ্জ', 'সুনামগঞ্জ'],
+    'রংপুর': ['রংপুর', 'দিনাজপুর', 'গাইবান্ধা', 'কুড়িগ্রাম', 'লালমনিরহাট', 'নীলফামারী', 'পঞ্চগড়', 'ঠাকুরগাঁও'],
+    'ময়মনসিংহ': ['ময়মনসিংহ', 'জামালপুর', 'শেরপুর', 'নেত্রকোণা'],
+  };
+
+  static double calculateDistanceKm(double lat1, double lon1, double lat2, double lon2) {
+    const r = 6371.0;
+    final dLat = (lat2 - lat1) * pi / 180.0;
+    final dLon = (lon2 - lon1) * pi / 180.0;
+    final a = sin(dLat / 2) * sin(dLat / 2) +
+        cos(lat1 * pi / 180.0) * cos(lat2 * pi / 180.0) * sin(dLon / 2) * sin(dLon / 2);
+    return r * 2 * atan2(sqrt(a), sqrt(1 - a));
+  }
+}
+
+class NearbyBusinessSearchWidget extends StatefulWidget {
+  final bool isBangla;
+  final String selectedCategory;
+
+  const NearbyBusinessSearchWidget({
+    super.key,
+    required this.isBangla,
+    required this.selectedCategory,
+  });
+
+  @override
+  State<NearbyBusinessSearchWidget> createState() => _NearbyBusinessSearchWidgetState();
+}
+
+class _NearbyBusinessSearchWidgetState extends State<NearbyBusinessSearchWidget> {
+  String _division = 'ঢাকা';
+  String _district = 'ঢাকা';
+
+  @override
+  Widget build(BuildContext context) {
+    final districts = BangladeshLocations.divisionDistricts[_division] ?? ['ঢাকা'];
+    if (!districts.contains(_district)) _district = districts.first;
+
+    Query query = FirebaseFirestore.instance
+        .collection('businesses')
+        .where('is_approved', isEqualTo: true)
+        .where('district', isEqualTo: _district);
+
+    if (widget.selectedCategory != 'all') {
+      query = query.where('category', isEqualTo: widget.selectedCategory);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _division,
+                decoration: InputDecoration(labelText: widget.isBangla ? 'বিভাগ' : 'Division', border: const OutlineInputBorder()),
+                items: BangladeshLocations.divisionDistricts.keys
+                    .map((d) => DropdownMenuItem(value: d, child: Text(d)))
+                    .toList(),
+                onChanged: (val) => setState(() {
+                  _division = val!;
+                  _district = BangladeshLocations.divisionDistricts[_division]!.first;
+                }),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _district,
+                decoration: InputDecoration(labelText: widget.isBangla ? 'জেলা' : 'District', border: const OutlineInputBorder()),
+                items: districts.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                onChanged: (val) => setState(() => _district = val!),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        StreamBuilder<QuerySnapshot>(
+          stream: query.snapshots(),
+          builder: (context, snap) {
+            if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+            final docs = snap.data!.docs;
+            if (docs.isEmpty) {
+              return Text(widget.isBangla ? 'এই জেলায় কোনো অনুমোদিত ব্যবসা পাওয়া যায়নি।' : 'No approved businesses in this district.');
+            }
+            return ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: docs.length,
+              itemBuilder: (context, i) {
+                final b = docs[i].data() as Map<String, dynamic>;
+                return Card(
+                  child: ListTile(
+                    leading: const CircleAvatar(child: Icon(Icons.storefront)),
+                    title: Text(b['name'] ?? ''),
+                    subtitle: Text('${b['address'] ?? ''} • ${b['opening_hours'] ?? '9 AM - 10 PM'}'),
+                    trailing: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text('⭐ ${b['rating'] ?? 'New'}'),
+                        Text(b['phone'] ?? '', style: const TextStyle(fontSize: 11)),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class MarketplaceService {
+  static final _db = FirebaseFirestore.instance;
+
+  // মার্চেন্ট নতুন প্রোডাক্ট যোগ করবে
+  static Future<void> addProduct({
+    required String businessId,
+    required String nameBn,
+    required String nameEn,
+    required double price,
+    required int stock,
+    required String category,
+    required String imageUrl,
+  }) async {
+    await _db.collection('products').add({
+      'business_id': businessId,
+      'name_bn': nameBn.trim(),
+      'name_en': nameEn.trim(),
+      'price': price,
+      'stock': stock,
+      'category': category,
+      'image_url': imageUrl,
+      'is_available': stock > 0,
+      'created_at': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // কাস্টমার অর্ডার প্লেস করবে (শুরুতে payment_status অবশ্যই pending থাকবে)
+  static Future<String> placeOrder({
+    required String customerUid,
+    required String businessId,
+    required List> items,
+    required double totalAmount,
+    required double deliveryFee,
+    required String deliveryAddress,
+    required String paymentMethod,
+  }) async {
+    final docRef = await _db.collection('orders').add({
+      'customer_uid': customerUid,
+      'business_id': businessId,
+      'rider_uid': '',
+      'items': items,
+      'total_amount': totalAmount,
+      'delivery_fee': deliveryFee,
+      'delivery_address': deliveryAddress,
+      'payment_method': paymentMethod,
+      'payment_status': 'pending',
+      'transaction_id': '',
+      'order_status': 'placed',
+      'created_at': FieldValue.serverTimestamp(),
+    });
+    return docRef.id;
+  }
+
+  // মার্চেন্ট বা রাইডার অর্ডার স্ট্যাটাস আপডেট করবে
+  static Future<void> updateOrderStatus(String orderId, String newStatus) async {
+    await _db.collection('orders').doc(orderId).update({
+      'order_status': newStatus,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+  }
+}
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class RiderDashboardScreen extends StatelessWidget {
+  final String riderUid;
+  final bool isBangla;
+
+  const RiderDashboardScreen({super.key, required this.riderUid, required this.isBangla});
+
+  Future<void> _updateLiveGps(String orderId, double lat, double lng) async {
+    await FirebaseFirestore.instance.collection('rider_tracking').doc(riderUid).set({
+      'rider_uid': riderUid,
+      'order_id': orderId,
+      'current_lat': lat,
+      'current_lng': lng,
+      'updated_at': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF006A4E),
+        foregroundColor: Colors.white,
+        title: Text(isBangla ? 'রাইডার ড্যাশবোর্ড' : 'Rider Dashboard'),
+      ),
+      body: StreamBuilder<QuerySnapshot>(
+        stream: FirebaseFirestore.instance
+            .collection('orders')
+            .where('rider_uid', isEqualTo: riderUid)
+            .snapshots(),
+        builder: (context, snap) {
+          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          final orders = snap.data!.docs;
+          if (orders.isEmpty) {
+            return Center(child: Text(isBangla ? 'কোনো ডেলিভারি অ্যাসাইন করা নেই।' : 'No assigned deliveries.'));
+          }
+          return ListView.builder(
+            itemCount: orders.length,
+            itemBuilder: (context, i) {
+              final data = orders[i].data() as Map<String, dynamic>;
+              final orderId = orders[i].id;
+              return Card(
+                margin: const EdgeInsets.all(10),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Order #${orderId.substring(0, 6)} • Status: ${data['order_status']}',
+                          style: const TextStyle(fontWeight: FontWeight.bold)),
+                      Text('Address: ${data['delivery_address'] ?? ''}'),
+                      Text('Total: ৳${data['total_amount']} (${data['payment_status']})'),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          ElevatedButton(
+                            onPressed: () async {
+                              await _updateLiveGps(orderId, 23.8103, 90.4125);
+                              await FirebaseFirestore.instance
+                                  .collection('orders')
+                                  .doc(orderId)
+                                  .update({'order_status': 'picked_up'});
+                            },
+                            child: Text(isBangla ? 'পিকআপ ও GPS শেয়ার' : 'Pick Up & Share GPS'),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton(
+                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF006A4E), foregroundColor: Colors.white),
+                            onPressed: () async {
+                              await FirebaseFirestore.instance
+                                  .collection('orders')
+                                  .doc(orderId)
+                                  .update({'order_status': 'delivered'});
+                            },
+                            child: Text(isBangla ? 'ডেলিভারি সম্পন্ন' : 'Mark Delivered'),
+                          ),
+                        ],
+                      )
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+
+class AuthorizedTicketBookingScreen extends StatefulWidget {
+  final String userUid;
+  final String bookingType; // 'bus', 'train', 'air', 'hotel'
+  final bool isBangla;
+
+  const AuthorizedTicketBookingScreen({
+    super.key,
+    required this.userUid,
+    required this.bookingType,
+    required this.isBangla,
+  });
+
+  @override
+  State<AuthorizedTicketBookingScreen> createState() => _AuthorizedTicketBookingScreenState();
+}
+
+class _AuthorizedTicketBookingScreenState extends State<AuthorizedTicketBookingScreen> {
+  final _fromController = TextEditingController();
+  final _toController = TextEditingController();
+  List<dynamic> _authorizedResults = [];
+  bool _loading = false;
+
+  // শুধুমাত্র অনুমোদিত পার্টনার API থেকে ডাটা আনা হবে
+  Future<void> _searchAuthorizedInventory() async {
+    setState(() => _loading = true);
+    try {
+      final callable = FirebaseFunctions.instance.httpsCallable('searchAuthorizedTickets');
+      final res = await callable.call({
+        'type': widget.bookingType,
+        'from': _fromController.text.trim(),
+        'to': _toController.text.trim(),
+      });
+      setState(() {
+        _authorizedResults = res.data['results'] ?? [];
+        _loading = false;
+      });
+    } catch (e) {
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.isBangla
+            ? 'অনুমোদিত পার্টনার API সংযুক্ত হলে লাইভ সিট দেখা যাবে।'
+            : 'Live seats appear once authorized partner API is connected.')),
+      );
+    }
+  }
+
+  Future<void> _createBookingRequest(Map<String, dynamic> item) async {
+    await FirebaseFirestore.instance.collection('bookings').add({
+      'user_uid': widget.userUid,
+      'type': widget.bookingType,
+      'provider_ref': item['provider_id'] ?? '',
+      'route_or_hotel': '${_fromController.text} - ${_toController.text}',
+      'fare': item['fare'] ?? 0,
+      'status': 'pending_payment',
+      'created_at': FieldValue.serverTimestamp(),
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF006A4E),
+        foregroundColor: Colors.white,
+        title: Text('${widget.bookingType.toUpperCase()} BOOKING'),
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            TextField(
+              controller: _fromController,
+              decoration: InputDecoration(
+                labelText: widget.isBangla ? 'কোথা থেকে / শহর' : 'From / City',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _toController,
+              decoration: InputDecoration(
+                labelText: widget.isBangla ? 'কোথায় / হোটেল' : 'To / Destination',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF006A4E), foregroundColor: Colors.white),
+                onPressed: _loading ? null : _searchAuthorizedInventory,
+                child: _loading
+                    ? const CircularProgressIndicator(color: Colors.white)
+                    : Text(widget.isBangla ? 'অনুমোদিত টিকেট খুঁজুন' : 'Search Authorized Tickets'),
+              ),
+            ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: _authorizedResults.length,
+                itemBuilder: (context, i) {
+                  final item = _authorizedResults[i] as Map<String, dynamic>;
+                  return ListTile(
+                    title: Text(item['operator_name'] ?? ''),
+                    subtitle: Text('Fare: ৳${item['fare']}'),
+                    trailing: ElevatedButton(
+                      onPressed: () => _createBookingRequest(item),
+                      child: const Text('Book'),
+                    ),
+                  );
+                },
+              ),
+            )
+          ],
+        ),
+      ),
+    );
+  }
+}
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class AdminDashboardScreen extends StatelessWidget {
+  final bool isBangla;
+  const AdminDashboardScreen({super.key, required this.isBangla});
+
+  @override
+  Widget build(BuildContext context) {
+    return DefaultTabController(
+      length: 4,
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: const Color(0xFF006A4E),
+          foregroundColor: Colors.white,
+          title: Text(isBangla ? 'অ্যাডমিন কন্ট্রোল প্যানেল' : 'Admin Dashboard'),
+          bottom: TabBar(
+            labelColor: Colors.white,
+            unselectedLabelColor: Colors.white70,
+            tabs: [
+              Tab(text: isBangla ? 'ব্যবসা অনুমোদন' : 'Approvals'),
+              Tab(text: isBangla ? 'ইউজার/রোল' : 'Users'),
+              Tab(text: isBangla ? 'অর্ডার' : 'Orders'),
+              Tab(text: isBangla ? 'অভিযোগ' : 'Complaints'),
+            ],
+          ),
+        ),
+        body: TabBarView(
+          children: [
+            // ১. ব্যবসা অনুমোদন (Approve Business Listings)
+            StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance.collection('businesses').snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                final docs = snap.data!.docs;
+                return ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final b = docs[i].data() as Map<String, dynamic>;
+                    final approved = b['is_approved'] == true;
+                    return ListTile(
+                      title: Text(b['name'] ?? ''),
+                      subtitle: Text('${b['category']} • ${b['district']}'),
+                      trailing: Switch(
+                        value: approved,
+                        onChanged: (val) => docs[i].reference.update({'is_approved': val}),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+
+            // ২. ইউজার ও রোল ম্যানেজমেন্ট (customer, merchant, rider, admin)
+            StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance.collection('users').snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                final docs = snap.data!.docs;
+                return ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final u = docs[i].data() as Map<String, dynamic>;
+                    return ListTile(
+                      title: Text(u['phone'] ?? ''),
+                      subtitle: Text('Role: ${u['role']}'),
+                      trailing: DropdownButton<String>(
+                        value: u['role'] ?? 'customer',
+                        items: ['customer', 'merchant', 'rider', 'admin']
+                            .map((r) => DropdownMenuItem(value: r, child: Text(r)))
+                            .toList(),
+                        onChanged: (newRole) {
+                          if (newRole != null) docs[i].reference.update({'role': newRole});
+                        },
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+
+            // ৩. সকল অর্ডার ও পেমেন্ট মনিটরিং
+            StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance.collection('orders').snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                final docs = snap.data!.docs;
+                return ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final o = docs[i].data() as Map<String, dynamic>;
+                    return ListTile(
+                      title: Text('Order #${docs[i].id.substring(0, 6)} • ৳${o['total_amount']}'),
+                      subtitle: Text('Order: ${o['order_status']} | Payment: ${o['payment_status']}'),
+                    );
+                  },
+                );
+              },
+            ),
+
+            // ৪. অভিযোগ ব্যবস্থাপনা (Manage Complaints)
+            StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance.collection('complaints').snapshots(),
+              builder: (context, snap) {
+                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                final docs = snap.data!.docs;
+                return ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final c = docs[i].data() as Map<String, dynamic>;
+                    return ListTile(
+                      title: Text(c['subject'] ?? 'Complaint'),
+                      subtitle: Text(c['message'] ?? ''),
+                      trailing: Text(c['status'] ?? 'open'),
+                    );
+                  },
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+import 'auth_module.dart';
+import 'bangladesh_location_module.dart';
+import 'rider_tracking_module.dart';
+import 'ticket_booking_module.dart';
+import 'admin_dashboard_module.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  runApp(const NicheSuperApp());
+}
+
+class NicheSuperApp extends StatefulWidget {
+  const NicheSuperApp({super.key});
+
+  @override
+  State<NicheSuperApp> createState() => _NicheSuperAppState();
+}
+
+class _NicheSuperAppState extends State<NicheSuperApp> {
+  bool isBangla = true;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'NICHE APPS - সবার আগে বাংলাদেশ',
+      theme: ThemeData(
+        primaryColor: const Color(0xFF006A4E),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF006A4E),
+          secondary: const Color(0xFFF42A41),
+        ),
+        useMaterial3: true,
+      ),
+      home: StreamBuilder<User?>(
+        stream: FirebaseAuth.instance.authStateChanges(),
+        builder: (context, authSnap) {
+          if (!authSnap.hasData) {
+            return PhoneOtpLoginScreen(isBangla: isBangla);
+          }
+          return SuperAppHomeShell(
+            uid: authSnap.data!.uid,
+            isBangla: isBangla,
+            onToggleLang: () => setState(() => isBangla = !isBangla),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class SuperAppHomeShell extends StatefulWidget {
+  final String uid;
+  final bool isBangla;
+  final VoidCallback onToggleLang;
+
+  const SuperAppHomeShell({
+    super.key,
+    required this.uid,
+    required this.isBangla,
+    required this.onToggleLang,
+  });
+
+  @override
+  State<SuperAppHomeShell> createState() => _SuperAppHomeShellState();
+}
+
+class _SuperAppHomeShellState extends State<SuperAppHomeShell> {
+  String _selectedCategory = 'all';
+
+  @override
+  Widget build(BuildContext context) {
+    final bn = widget.isBangla;
+
+    return StreamBuilder<DocumentSnapshot>(
+      stream: FirebaseFirestore.instance.collection('users').doc(widget.uid).snapshots(),
+      builder: (context, userSnap) {
+        final userData = (userSnap.data?.data() as Map<String, dynamic>?) ?? {};
+        final role = userData['role'] ?? 'customer';
+
+        return Scaffold(
+          appBar: AppBar(
+            backgroundColor: const Color(0xFF006A4E),
+            foregroundColor: Colors.white,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('NICHE APPS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                Text(bn ? 'সবার আগে বাংলাদেশ' : 'Bangladesh First',
+                    style: const TextStyle(fontSize: 12, color: Colors.amberAccent)),
+              ],
+            ),
+            actions: [
+              if (role == 'admin')
+                IconButton(
+                  icon: const Icon(Icons.admin_panel_settings),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => AdminDashboardScreen(isBangla: bn)),
+                  ),
+                ),
+              if (role == 'rider')
+                IconButton(
+                  icon: const Icon(Icons.delivery_dining),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => RiderDashboardScreen(riderUid: widget.uid, isBangla: bn)),
+                  ),
+                ),
+              TextButton(
+                onPressed: widget.onToggleLang,
+                child: Text(bn ? 'ENG' : 'বাংলা', style: const TextStyle(color: Colors.white)),
+              ),
+              IconButton(
+                icon: const Icon(Icons.logout),
+                onPressed: () => FirebaseAuth.instance.signOut(),
+              ),
+            ],
+          ),
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  bn ? 'বাংলাদেশের সব প্রয়োজন, এখন এক অ্যাপেই।' : 'All needs of Bangladesh, now in one app.',
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF006A4E)),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _serviceChip(bn ? 'সব' : 'All', 'all'),
+                    _serviceChip(bn ? 'ফুড ডেলিভারি' : 'Food', 'restaurant'),
+                    _serviceChip(bn ? 'ফার্মেসি' : 'Pharmacy', 'pharmacy'),
+                    _serviceChip(bn ? 'ফ্যাশন' : 'Fashion', 'fashion'),
+                    _serviceChip(bn ? 'গ্রোসারি' : 'Grocery', 'grocery'),
+                    _serviceChip(bn ? 'হোম সার্ভিস' : 'Home Service', 'home_service'),
+                    ActionChip(
+                      label: Text(bn ? 'বাস টিকেট' : 'Bus Ticket'),
+                      onPressed: () => _openTicket('bus'),
+                    ),
+                    ActionChip(
+                      label: Text(bn ? 'ট্রেন ও এয়ার' : 'Train & Air'),
+                      onPressed: () => _openTicket('air'),
+                    ),
+                    ActionChip(
+                      label: Text(bn ? 'হোটেল' : 'Hotel'),
+                      onPressed: () => _openTicket('hotel'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                NearbyBusinessSearchWidget(isBangla: bn, selectedCategory: _selectedCategory),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _serviceChip(String label, String cat) {
+    return ChoiceChip(
+      label: Text(label),
+      selected: _selectedCategory == cat,
+      onSelected: (_) => setState(() => _selectedCategory = cat),
+    );
+  }
+
+  void _openTicket(String type) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AuthorizedTicketBookingScreen(
+          userUid: widget.uid,
+          bookingType: type,
+          isBangla: widget.isBangla,
+        ),
+      ),
+    );
+  }
+}
+import 'dart:math';
+import 'package:flutter/material.dart';
+
+class NicheAppsLogo extends StatelessWidget {
+  final double size;
+  final bool showBrandText;
+  final bool isBangla;
+  final bool darkBackground;
+
+  const NicheAppsLogo({
+    super.key,
+    this.size = 96,
+    this.showBrandText = true,
+    this.isBangla = true,
+    this.darkBackground = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final primaryTextColor =
+        darkBackground ? Colors.white : const Color(0xFF0B251E);
+    final taglineColor =
+        darkBackground ? const Color(0xFFFFD166) : const Color(0xFF006A4E);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(size * 0.28),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                Color(0xFF004D38),
+                Color(0xFF006A4E),
+                Color(0xFF0F8A68),
+              ],
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF006A4E).withOpacity(0.32),
+                blurRadius: size * 0.22,
+                offset: Offset(0, size * 0.08),
+              ),
+            ],
+            border: Border.all(
+              color: Colors.white.withOpacity(0.22),
+              width: 1.5,
+            ),
+          ),
+          child: Padding(
+            padding: EdgeInsets.all(size * 0.14),
+            child: CustomPaint(
+              painter: _NicheEmblemPainter(),
+            ),
+          ),
+        ),
+        if (showBrandText) ...[
+          SizedBox(height: size * 0.12),
+          Text(
+            'NICHE APPS',
+            style: TextStyle(
+              fontSize: (size * 0.23).clamp(16, 28),
+              fontWeight: FontWeight.w900,
+              letterSpacing: 1.2,
+              color: primaryTextColor,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            isBangla ? 'সবার আগে বাংলাদেশ' : 'Bangladesh First',
+            style: TextStyle(
+              fontSize: (size * 0.15).clamp(12, 18),
+              fontWeight: FontWeight.w700,
+              color: const Color(0xFFF42A41),
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            isBangla
+                ? 'বাংলাদেশের সব প্রয়োজন, এখন এক অ্যাপেই।'
+                : 'All needs of Bangladesh, now in one app.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: (size * 0.115).clamp(10, 14),
+              fontWeight: FontWeight.w500,
+              color: taglineColor,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _NicheEmblemPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final center = Offset(w * 0.5, h * 0.52);
+
+    // ১. পেছনের সূর্য/আভা বৃত্ত (লাল-সোনালী হাইলাইট)
+    final sunPaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFFFF5A6E), Color(0xFFF42A41)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      ).createShader(Rect.fromCircle(center: Offset(w * 0.66, h * 0.30), radius: w * 0.20));
+
+    canvas.drawCircle(Offset(w * 0.66, h * 0.30), w * 0.18, sunPaint);
+
+    // ২. আনকমন ম্যাপ-পিন + 'N' ফর্মের স্টাইলাইজড সিলুয়েট
+    final pinPath = Path();
+    pinPath.moveTo(w * 0.50, h * 0.96); // নিচের পয়েন্ট
+    pinPath.cubicTo(
+      w * 0.14, h * 0.66,
+      w * 0.15, h * 0.14,
+      w * 0.50, h * 0.14,
+    );
+    pinPath.cubicTo(
+      w * 0.85, h * 0.14,
+      w * 0.86, h * 0.66,
+      w * 0.50, h * 0.96,
+    );
+    pinPath.close();
+
+    final pinPaint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.fill;
+    canvas.drawShadow(pinPath, Colors.black.withOpacity(0.25), 4, false);
+    canvas.drawPath(pinPath, pinPaint);
+
+    // ৩. পিনের ভেতরে ৪টি সুপার-অ্যাপ নোড (মার্কেটপ্লেস, ম্যাপ, টিকেট, পেমেন্ট)
+    final nodePaint = Paint()
+      ..color = const Color(0xFF006A4E)
+      ..style = PaintingStyle.fill;
+
+    final accentNodePaint = Paint()
+      ..color = const Color(0xFFF42A41)
+      ..style = PaintingStyle.fill;
+
+    final r = w * 0.062;
+    final leftX = w * 0.39;
+    final rightX = w * 0.61;
+    final topY = h * 0.36;
+    final bottomY = h * 0.56;
+
+    // সংযোগ রেখা (কানেক্টেড ইকোসিস্টেম বোঝাতে)
+    final linePaint = Paint()
+      ..color = const Color(0xFF006A4E).withOpacity(0.45)
+      ..strokeWidth = w * 0.025
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawLine(Offset(leftX, topY), Offset(leftX, bottomY), linePaint);
+    canvas.drawLine(Offset(leftX, topY), Offset(rightX, bottomY), linePaint);
+    canvas.drawLine(Offset(rightX, bottomY), Offset(rightX, topY), linePaint);
+
+    canvas.drawCircle(Offset(leftX, topY), r, nodePaint);
+    canvas.drawCircle(Offset(leftX, bottomY), r, nodePaint);
+    canvas.drawCircle(Offset(rightX, bottomY), r, nodePaint);
+    canvas.drawCircle(Offset(rightX, topY), r * 1.12, accentNodePaint);
+
+    // ৪. কৌণিক অরবিট আর্ক
+    final arcPaint = Paint()
+      ..color = const Color(0xFFFFD166)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.024
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: w * 0.33),
+      pi * 0.85,
+      pi * 0.55,
+      false,
+      arcPaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
